@@ -2,9 +2,18 @@ from crewai import Crew, Process
 # Using relative imports to make it work when running from the project root
 from .agent_factory import SelfHealingAgents
 from .tasks import SelfHealingTasks
-from .agents import STATUS_SUCCESS, STATUS_LOGICAL_ERROR, STATUS_CRITICAL_RUNTIME_ERROR, STATUS_CRITICAL_SYNTAX_ERROR, NO_TESTS_FOUND
+from self_healing_agents.schemas import (
+    normalize_critic_report,
+    normalize_plan,
+    STATUS_SUCCESS,
+    STATUS_LOGICAL_ERROR,
+    STATUS_CRITICAL_RUNTIME_ERROR,
+    STATUS_CRITICAL_SYNTAX_ERROR,
+    NO_TESTS_FOUND,
+)
 import sys
 import os
+# Note: STATUS_* sourced from schemas (single truth); agents reexports also available
 # Initialize LLM (e.g., using ChatGroq or ChatOpenAI)
 # from langchain_groq import ChatGroq
 # llm = ChatGroq(temperature=0, model_name="mixtral-8x7b-32768", api_key="YOUR_GROQ_API_KEY")
@@ -113,28 +122,12 @@ class Orchestrator:
         print("\n=== Step 3: Initial Critique Phase ===")
         critique_result = critic.run(initial_code, self.user_request, plan_result)
         
-        # Add detailed logging of the critique result
-        print("DIAGNOSTIC: Initial critique result keys: ", critique_result.keys() if isinstance(critique_result, dict) else "Not a dict")
-        print("DIAGNOSTIC: Initial critique overall_status: ", critique_result.get('overall_status', 'NOT_FOUND') if isinstance(critique_result, dict) else "Not a dict")
-        print("DIAGNOSTIC: Initial critique score: ", critique_result.get('quantitative_score', 'NOT_FOUND') if isinstance(critique_result, dict) else "Not a dict")
-        print("DIAGNOSTIC: Initial critique test results: ", len(critique_result.get('test_results', [])) if isinstance(critique_result, dict) else "Not a dict")
-        print("DIAGNOSTIC: Initial critique failed_test_details: ", len(critique_result.get('failed_test_details', [])) if isinstance(critique_result, dict) else "Not a dict")
-        
-        # Extract the overall status from the critique
-        if isinstance(critique_result, dict):
-            # Check for field name variations (either 'overall_status' or 'status')
-            if 'overall_status' in critique_result:
-                overall_status = critique_result.get('overall_status')
-            else:
-                overall_status = critique_result.get('status', 'UNKNOWN_ERROR')
-                
-            # Check for field name variations (either 'quantitative_score' or 'score')
-            if 'quantitative_score' in critique_result:
-                score = critique_result.get('quantitative_score')
-            else:
-                score = critique_result.get('score', 0.0)
-        else:
-            # Handle unexpected critique result format
+        # WP4: Replace manual field variation checks + DIAGNOSTIC with normalize (prevents drift, central logging)
+        norm_crit = normalize_critic_report(critique_result)
+        overall_status = norm_crit.status
+        score = norm_crit.score
+        print(f"HEALING_DECISION: initial_critique | status={overall_status} score={score:.4f} is_failure={norm_crit.is_failure()}")
+        if not isinstance(critique_result, dict):
             print("Error: Unexpected format for critique result. Cannot proceed with self-healing.")
             return {"error": "Unexpected critique result format", "final_code": initial_code}
             
@@ -167,49 +160,27 @@ class Orchestrator:
         print("Re-evaluating the directly fixed code...")
         direct_fix_critique = critic.run(fixed_code, self.user_request, plan_result)
         
-        # Add detailed logging of the direct fix critique result
-        print("DIAGNOSTIC: Direct fix critique type:", type(direct_fix_critique))
-        print("DIAGNOSTIC: Direct fix critique result keys: ", direct_fix_critique.keys() if isinstance(direct_fix_critique, dict) else "Not a dict")
-        print("DIAGNOSTIC: Direct fix critique overall_status: ", direct_fix_critique.get('overall_status', 'NOT_FOUND') if isinstance(direct_fix_critique, dict) else "Not a dict")
-        print("DIAGNOSTIC: Direct fix critique score: ", direct_fix_critique.get('quantitative_score', 'NOT_FOUND') if isinstance(direct_fix_critique, dict) else "Not a dict")
-        print("DIAGNOSTIC: Direct fix critique test results: ", len(direct_fix_critique.get('test_results', [])) if isinstance(direct_fix_critique, dict) else "Not a dict")
-        print("DIAGNOSTIC: Direct fix critique failed_test_details: ", len(direct_fix_critique.get('failed_test_details', [])) if isinstance(direct_fix_critique, dict) else "Not a dict")
+        # WP4: normalize instead of repetitive DIAGNOSTIC + if 'overall'/'quant' blocks
+        norm_direct = normalize_critic_report(direct_fix_critique)
+        direct_fix_status = norm_direct.status
+        direct_fix_score = norm_direct.score
+        print(f"HEALING_DECISION: direct_fix_critique | status={direct_fix_status} score={direct_fix_score:.4f}")
         
-        # Extract the overall status from the direct fix critique
-        if isinstance(direct_fix_critique, dict):
-            # Check for field name variations and use the correct ones
-            # The Critic might return either 'overall_status' or 'status'
-            if 'overall_status' in direct_fix_critique:
-                direct_fix_status = direct_fix_critique.get('overall_status')
-            else:
-                direct_fix_status = direct_fix_critique.get('status', 'UNKNOWN_ERROR')
-                
-            # The Critic might return either 'quantitative_score' or 'score'
-            if 'quantitative_score' in direct_fix_critique:
-                direct_fix_score = direct_fix_critique.get('quantitative_score')
-            else:
-                direct_fix_score = direct_fix_critique.get('score', 0.0)
-                
-            print(f"Direct fix result - Status: {direct_fix_status}, Score: {direct_fix_score}")
-            
-            # If the direct fix was successful, return the fixed code
-            if direct_fix_status in ['SUCCESS', 'PARTIAL_SUCCESS']:
-                print("\n=== Step 5: Self-Healing Module (Skipped) ===")
-                print("Direct error-fixing was successful. Skipping Self-Healing Module.")
-                return {
-                    "status": "COMPLETED",
-                    "source": "DIRECT_FIX",
-                    "score": direct_fix_score,
-                    "final_code": fixed_code
-                }
-            # Update best code and score if direct fix improved the code
-            if direct_fix_score > best_score:
-                best_code = fixed_code
-                best_score = direct_fix_score
-                print(f"Direct fix improved the code (Score: {best_score}), but still has issues.")
-        else:
-            # Handle unexpected critique result format
-            print("Error: Unexpected format for direct fix critique result.")
+        if direct_fix_status in [STATUS_SUCCESS, 'PARTIAL_SUCCESS'] or (not norm_direct.is_failure() and direct_fix_score > 0.5):
+            print("\n=== Step 5: Self-Healing Module (Skipped) ===")
+            print("Direct error-fixing was successful (or sufficiently improved). Skipping Self-Healing Module.")
+            return {
+                "status": "COMPLETED",
+                "source": "DIRECT_FIX",
+                "score": direct_fix_score,
+                "final_code": fixed_code
+            }
+        # Update best if improved
+        if direct_fix_score > best_score:
+            best_code = fixed_code
+            best_score = direct_fix_score
+            print(f"Direct fix improved the code (Score: {best_score}), but still has issues.")
+        # (no else needed; fallthrough to healing if still failing)
         
         # Step 5: Self-Healing Module (only if direct fix didn't fully succeed)
         print("\n=== Step 5: Self-Healing Module ===")
@@ -236,19 +207,17 @@ class Orchestrator:
         print("Evaluating the healed code...")
         healed_critique = critic.run(healed_code, self.user_request, plan_result)
         
-        if isinstance(healed_critique, dict):
-            healed_status = healed_critique.get('overall_status', 'UNKNOWN_ERROR')
-            healed_score = healed_critique.get('quantitative_score', 0.0)
-            
-            # Compare with the best score so far (which might be from direct fix)
-            if healed_score > best_score:
-                best_code = healed_code
-                best_score = healed_score
-                best_source = "SELF_HEALING"
-            else:
-                best_source = "DIRECT_FIX" if best_code == fixed_code else "INITIAL"
+        # WP4 normalize for final
+        norm_healed = normalize_critic_report(healed_critique if 'healed_critique' in locals() else {})
+        healed_status = norm_healed.status
+        healed_score = norm_healed.score
+        print(f"HEALING_DECISION: self_heal_final | status={healed_status} score={healed_score:.4f}")
+        
+        if healed_score > best_score:
+            best_code = healed_code
+            best_score = healed_score
+            best_source = "SELF_HEALING"
         else:
-            # Handle unexpected critique result format
             best_source = "DIRECT_FIX" if best_code == fixed_code else "INITIAL"
             
         # Return the final result with the best code

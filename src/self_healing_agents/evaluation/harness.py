@@ -1,18 +1,12 @@
-import sys
-import os
-# Ensure the src directory is in the Python path for relative imports to work correctly
-# when running the module directly or with python -m
-# Get the absolute path to the directory containing the current file (evaluation)
-current_dir = os.path.dirname(os.path.abspath(__file__))
-# Get the path to the src directory (evaluation -> self_healing_agents -> src)
-src_dir = os.path.dirname(os.path.dirname(current_dir)) 
-if src_dir not in sys.path:
-    sys.path.insert(0, src_dir)
-
 import logging
-import re # Added for stripping ANSI codes
+import re  # Added for stripping ANSI codes
 from typing import Any, Dict, List, Tuple, Optional
 import datetime
+
+# NOTE: Removed fragile src/ sys.path hack (was dirname x2 + insert).
+# Package imports below use absolute `self_healing_agents.*` (per Agents.md).
+# For direct execution of this module or PYTHONPATH scenarios, rely on:
+#   PYTHONPATH=src python -m ...   or   pip install -e .   or pytest (which sets pythonpath per pytest.ini).
 
 # Actual agent and LLM service imports
 from self_healing_agents.agents import Planner, Executor, Critic
@@ -20,7 +14,12 @@ from self_healing_agents.llm_service import LLMService, LLMServiceError
 from self_healing_agents.prompts import DEFAULT_EXECUTOR_SYSTEM_PROMPT
 # Import actual PromptModifier and related schemas
 from self_healing_agents.prompt_modifier import PromptModifier as ActualPromptModifier, PromptInfo
-from self_healing_agents.schemas import CriticReport as CriticReportDataclass, CRITIC_STATUS_FAILURE_EVALUATION
+from self_healing_agents.schemas import (
+    CriticReport as CriticReportDataclass,
+    CRITIC_STATUS_FAILURE_EVALUATION,
+    normalize_critic_report,
+    normalize_plan,
+)
 
 # --- Console Coloring Utility ---
 class TermColors:
@@ -124,7 +123,8 @@ def run_single_task(
 
             # 2. Run Executor (re-using the last plan from the main loop)
             #    The 'plan' variable should be accessible from the outer scope of run_single_task
-            last_plan = task_run_log["iterations_data"][-1]["planner_output"] if task_run_log["iterations_data"] and "planner_output" in task_run_log["iterations_data"][-1] else {"plan_steps": ["No previous plan available for candidate evaluation."]}
+            last_plan_raw = task_run_log["iterations_data"][-1]["planner_output"] if task_run_log["iterations_data"] and "planner_output" in task_run_log["iterations_data"][-1] else {"steps": ["No previous plan available for candidate evaluation."]}
+            last_plan = normalize_plan(last_plan_raw)
             
             logger.info(f"      [Harness Callback] Running Executor with candidate prompt.")
             temp_executor_generated_code = executor.run(plan=last_plan, original_request=current_task_description)
@@ -284,6 +284,7 @@ def run_single_task(
             task_run_log["final_status"] = "SUCCESS"
             break
         elif critic_status.startswith("FAILURE_") or current_score < CRITIC_SUCCESS_THRESHOLD:
+            logger.info("HEALING_DECISION: harness triggering self-heal (Evo or direct) | status=%s score=%.4f", critic_status, current_score)
             fail_msg = f"Task '{TermColors.color_text(task_id, TermColors.FAIL)}' FAILED (score {current_score}) in iteration {i + 1}. Critic: {critic_status}"
             logger.warning(TermColors.color_text(f"    {fail_msg}", TermColors.WARNING))
             
@@ -293,12 +294,13 @@ def run_single_task(
                 if prompt_modifier_for_task is None:
                     logger.info("      Instantiating PromptModifier for this task.")
                     
-                    # Convert dict from critic to the dataclass PromptModifier expects
+                    # Convert via normalizer (WP4) for schema robustness before dataclass
                     try:
-                        critic_report_obj = CriticReportDataclass(**critic_report_dict)
-                    except TypeError as te:
-                        logger.error(f"    Could not convert critic_report_dict to CriticReportDataclass: {te}. Using placeholder critic report for PromptInfo.")
-                        critic_report_obj = CriticReportDataclass(status="FAILURE_CONVERSION", score=0.0, summary=f"Dict to dataclass conversion failed: {te}")
+                        normed = normalize_critic_report(critic_report_dict)
+                        critic_report_obj = CriticReportDataclass(**{f: getattr(normed, f) for f in ["status","score","error_details","test_results","summary","execution_stdout","execution_stderr"]})
+                    except Exception as te:
+                        logger.error(f"    Could not convert via normalize: {te}. Using placeholder.")
+                        critic_report_obj = CriticReportDataclass(status="FAILURE_CONVERSION", score=0.0, summary=f"Normalize failed: {te}")
                     
                     prompt_modifier_for_task = ActualPromptModifier(
                         llm_service=llm_service_instance,
