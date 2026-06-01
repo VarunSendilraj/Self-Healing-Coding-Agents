@@ -6,7 +6,10 @@ from self_healing_agents.schemas import (
     CRITIC_STATUS_SUCCESS,
     CRITIC_STATUS_FAILURE_SYNTAX,
     CRITIC_STATUS_FAILURE_RUNTIME,
-    CRITIC_STATUS_FAILURE_LOGIC
+    CRITIC_STATUS_FAILURE_LOGIC,
+    CRITIC_STATUS_FAILURE_EVALUATION,  # ensure available
+    normalize_critic_report,
+    normalize_plan,
 )
 
 from self_healing_agents.llm_service import LLMService, LLMServiceError
@@ -27,6 +30,14 @@ class PromptInfo:
     critic_report: Optional[CriticReport] = None 
 
 class PromptModifier:
+    """
+    PromptModifier supports two modes in one coherent class (WP4 cleanup):
+    - Simple run(initial_prompt, feedback, ...): 1-shot prompt optimization used by orchestration.py.
+    - EvoPrompt via run_self_healing_iteration + population methods: used by evaluation harnesses for iterative evolution.
+
+    Uses normalize_* from schemas for robust handling of critic/plan shapes.
+    All main documented entrypoints (run, run_self_healing_iteration) are preserved and cleaned.
+    """
     def __init__(self, name: str = "PromptModifier", llm_service = None, initial_prompt: str = None, initial_score: float = None, initial_critic_report = None, task_id: str = "default", max_population_size: int = MAX_POPULATION_SIZE_N):
         """
         Constructor for PromptModifier agent that works with both the original implementation and enhanced flow.
@@ -70,14 +81,16 @@ class PromptModifier:
         """
         print(f"PromptModifier '{self.name}': Generating optimized prompt based on feedback...")
         
-        # Extract relevant information from the feedback
-        status = feedback.get('overall_status', 'UNKNOWN_ERROR')
-        score = feedback.get('quantitative_score', 0.0)
-        error_type = feedback.get('execution_error_type')
-        error_message = feedback.get('execution_error_message')
-        traceback = feedback.get('execution_traceback')
-        test_failures = feedback.get('failed_test_details', [])
-        concise_summary = feedback.get('concise_summary', '')
+        # Use normalize (WP4 single source) to robustly handle any critic feedback shape from callers
+        norm_fb = normalize_critic_report(feedback)
+        status = norm_fb.status
+        score = norm_fb.score
+        err_d = norm_fb.error_details or {}
+        error_type = err_d.get("type") if isinstance(err_d, dict) else None
+        error_message = err_d.get("message") if isinstance(err_d, dict) else str(err_d)
+        tb = err_d.get("traceback") if isinstance(err_d, dict) else None
+        test_failures = norm_fb.test_results or []
+        concise_summary = norm_fb.summary or ""
         
         # Construct a message for the LLM to create an improved prompt
         system_message = {
@@ -91,8 +104,8 @@ class PromptModifier:
         # Add specific error details if available
         if error_type:
             failure_details += f"\nError Type: {error_type}\nError Message: {error_message}"
-            if traceback:
-                failure_details += f"\nTraceback:\n{traceback}"
+            if tb:
+                failure_details += f"\nTraceback:\n{tb}"
         
         # Add details about failed tests
         if test_failures:
@@ -128,13 +141,24 @@ class PromptModifier:
             print(f"PromptModifier '{self.name}': Error generating optimized prompt: {e}")
             # Fall back to the original prompt with some basic enhancements
             return initial_prompt + "\n\nAlso, please ensure your code is correct, handles edge cases, and is well-tested. Pay special attention to potential errors and write defensive code."
-    
-    """
-    Manages the EvoPrompt process for a single task instance to refine prompts for an Executor agent.
-    This class is stateful per task instance.
-    """
+
+    # Note: run() above is the simple 1-shot optimizer used by orchestration.py enhanced flow.
+    # The EvoPrompt population/evolve logic (run_self_healing_iteration etc) follows for harnesses.
+    # (Stray docstring cleaned in WP4; class now coherent.)
+
     def _add_to_population(self, prompt_info: PromptInfo):
-        """Adds a prompt to the population, sorts by score (and then by recency for ties), and prunes to maintain max_population_size."""
+        """Adds (or updates) a prompt in the population by prompt text.
+
+        If a prompt with the same .prompt text already exists (e.g. re-failing prompt from prior iteration
+        or re-eval in run_self_healing_iteration), replace its entry with the new PromptInfo (carrying
+        updated score/iteration/critic_report). This supports the "update if already exists" semantics
+        expected by callers and tests.
+
+        Then sorts by score (desc), then iteration_created (desc) for recency tie-break, and prunes to max.
+        """
+        # Update semantics for duplicate prompt texts (keyed by the prompt string itself): replace rather than duplicate.
+        # This keeps population unique by prompt text and honors fresher data passed on re-add (e.g. via normalize flows in harness).
+        self.prompt_population = [pi for pi in self.prompt_population if pi.prompt != prompt_info.prompt]
         self.prompt_population.append(prompt_info)
         # Sort by score (descending), then by iteration_created (descending) to favor newer prompts in case of a tie in scores.
         self.prompt_population.sort(key=lambda pi: (pi.score, pi.iteration_created), reverse=True)
@@ -384,10 +408,10 @@ class PromptModifier:
                     )
                 except Exception as e:
                     print(f"      Error during orchestrator_callback_evaluate_candidate for prompt \"{candidate_prompt_text[:70]}...\": {e}")
-                    # Create a dummy critic report indicating evaluation failure
-                    from self_healing_agents.schemas import CRITIC_STATUS_FAILURE_EVALUATION # Assuming this status exists
+                    # Create a dummy critic report indicating evaluation failure (use imported constant, no globals() hack)
+                    dummy_status = CRITIC_STATUS_FAILURE_EVALUATION or "FAILURE_EVALUATION"
                     critic_report_for_candidate = CriticReport(
-                        status=CRITIC_STATUS_FAILURE_EVALUATION if 'CRITIC_STATUS_FAILURE_EVALUATION' in globals() else "FAILURE_EVALUATION",
+                        status=dummy_status,
                         score=0.0, # Penalize heavily
                         summary=f"Failed to evaluate candidate prompt due to orchestrator callback error: {e}",
                         error_details=str(e),
