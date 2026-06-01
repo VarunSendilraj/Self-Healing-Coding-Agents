@@ -39,7 +39,7 @@ def test_llm_service_init_openai_success(mock_chat_openai_constructor):
     mock_chat_openai_constructor.assert_called_once_with(
         model_name="gpt-3.5-turbo",
         api_key="fake_openai_key",
-        temperature=0.7,
+        temperature=0.0,
         max_tokens=1024,
     )
 
@@ -51,7 +51,8 @@ def test_llm_service_init_deepseek_success(mock_chat_deepseek_constructor):
     assert service.api_key == "fake_deepseek_key"
     mock_chat_deepseek_constructor.assert_called_once_with(
         model="deepseek-chat",
-        temperature=0.7,
+        api_key="fake_deepseek_key",
+        temperature=0.0,
         max_tokens=1024,
     )
 
@@ -63,7 +64,7 @@ def test_llm_service_init_with_direct_api_key(mock_chat_openai_constructor):
     mock_chat_openai_constructor.assert_called_once_with(
         model_name="gpt-3.5-turbo",
         api_key="direct_key",
-        temperature=0.7,
+        temperature=0.0,
         max_tokens=1024,
     )
 
@@ -72,6 +73,7 @@ def test_llm_service_init_with_direct_api_key(mock_chat_openai_constructor):
 def test_llm_service_init_failure_missing_key(monkeypatch):
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
     with pytest.raises(LLMServiceError, match="API key for openai not found"):
+        # Note: error msg no longer leaks concrete env var name (e.g. OPENAI_API_KEY)
         LLMService(provider="openai", model_name="gpt-3.5-turbo")
 
 # Test initialization failure for unsupported provider
@@ -242,6 +244,111 @@ def test_deepseek_not_installed(monkeypatch):
     monkeypatch.setattr('self_healing_agents.llm_service.ChatDeepSeek', None)
     with pytest.raises(LLMServiceError, match="ChatDeepSeek not found"):
         LLMService(provider="deepseek", model_name="deepseek-chat")
+
+
+# --- New tests for WP3 LLMService hardening (mock mechanism, JSON robustness, temp default, etc.) ---
+
+def test_explicit_testing_mock_bypass_allows_invalid_provider_and_no_key():
+    """Explicit _testing_mock=True replaces name-based hack (review Issues 2,4,12).
+    Mocks can use invalid provider like 'mock' and no real key; _client=None.
+    """
+    # Even with no env and bad provider, this succeeds only because of the flag
+    service = LLMService(provider="mock", model_name="mock-model", _testing_mock=True)
+    assert service.provider == "mock"
+    assert service.api_key == "mock"
+    assert service._client is None
+    assert service.temperature == 0.0  # default
+
+
+def test_name_based_mock_no_longer_bypasses():
+    """The old `if cls_name.startswith("mock")` hack is gone. Subclass with 'Mock' name
+    but without _testing_mock=True will hit validation and fail (if bad provider or missing key).
+    """
+    class StillNamedMockButNotFlagged(LLMService):
+        def __init__(self):
+            # Intentionally omit _testing_mock so validation runs
+            super().__init__(provider="mock", model_name="x", api_key="dummy")  # bad provider
+
+    with pytest.raises(LLMServiceError, match="Unsupported LLM provider: mock"):
+        StillNamedMockButNotFlagged()
+
+
+def test_deepseek_passes_api_key_consistently(mock_chat_deepseek_constructor):
+    """DeepSeek now receives api_key like OpenAI path (review Issue 4)."""
+    # The fixture already patches; call with explicit key
+    service = LLMService(provider="deepseek", model_name="deepseek-chat", api_key="explicit_ds_key")
+    assert service.api_key == "explicit_ds_key"
+    # Note: the constructor mock may have been called by prior tests in module; use assert_any or just check last
+    # For isolation we re-check the args of last call
+    last_call = mock_chat_deepseek_constructor.call_args
+    assert last_call is not None
+    assert last_call.kwargs.get("api_key") == "explicit_ds_key"
+    assert last_call.kwargs.get("temperature") == 0.0
+
+
+def test_invoke_json_robust_parsing_variants(mock_chat_deepseek_constructor):
+    """_parse_json_content handles fence variants, pre/post text (review Issue 5).
+    Replaces fragile startswith/endswith exact.
+    """
+    mock_client = mock_chat_deepseek_constructor.return_value
+    service = LLMService(provider="deepseek", model_name="deepseek-chat")
+
+    test_cases = [
+        # direct
+        ('{"a": 1}', {"a": 1}),
+        # json fence with nl and ws
+        ('Some text before.\n```json\n{"b": 2}\n```\n trailing', {"b": 2}),
+        # generic fence
+        ('prefix ``` \n [1,2,3] \n``` suffix', [1, 2, 3]),
+        # json fence no lang, messy
+        ('```json   {"c": "d"}   ```', {"c": "d"}),
+        # unfenced but has json inside prose (heuristic)
+        ('The result is this: {"e": true} and more text.', {"e": True}),
+    ]
+    for raw_content, expected in test_cases:
+        mock_resp = MagicMock()
+        mock_resp.content = raw_content
+        mock_client.invoke.return_value = mock_resp
+        result = service.invoke([{"role": "user", "content": "x"}], expect_json=True)
+        assert result == expected, f"Failed on: {raw_content[:30]}"
+
+
+def test_invoke_json_parse_failure_still_raises(mock_chat_deepseek_constructor):
+    """On unparseable, still raises the parse error (no silent fallback)."""
+    mock_client = mock_chat_deepseek_constructor.return_value
+    mock_resp = MagicMock()
+    mock_resp.content = "not json at all, no braces even"
+    mock_client.invoke.return_value = mock_resp
+    service = LLMService(provider="deepseek", model_name="deepseek-chat")
+    with pytest.raises(LLMServiceError, match="Failed to parse LLM output as JSON"):
+        service.invoke([{"role": "user", "content": "x"}], expect_json=True)
+
+
+def test_invoke_uses_retry_wrapper_for_transients(monkeypatch, mock_chat_deepseek_constructor):
+    """Basic retry logic present (review Issue 7); we simulate transient then success."""
+    mock_client = mock_chat_deepseek_constructor.return_value
+    call_count = {"n": 0}
+
+    def flaky_invoke(_msgs):
+        call_count["n"] += 1
+        if call_count["n"] < 2:
+            raise Exception("rate limit exceeded, try later")  # transient
+        resp = MagicMock()
+        resp.content = "ok after retry"
+        return resp
+
+    mock_client.invoke.side_effect = flaky_invoke
+    service = LLMService(provider="deepseek", model_name="deepseek-chat")
+    out = service.invoke([{"role": "user", "content": "hi"}])
+    assert out == "ok after retry"
+    assert call_count["n"] == 2  # initial fail + retry success
+
+
+def test_temperature_default_is_zero_for_determinism():
+    """Default reverted to 0.0 (review Issue 1); critical for classification/plan/evo determinism in self-healing."""
+    with patch('self_healing_agents.llm_service.ChatDeepSeek'):
+        service = LLMService(provider="deepseek", model_name="test")
+    assert service.temperature == 0.0
 
 # Python path comment fix - remove if it was temporary for local testing
 # We need to ensure that the tests can run in CI/remotely without path hacks.
