@@ -6,20 +6,35 @@ import resource
 import json
 from contextlib import redirect_stdout, redirect_stderr
 
+# WARNING (per sandbox review): This is the *secondary* execution path (used only via optional
+# CodeAnalyzerCritic integration in some harnesses). It does a plain exec() in the *child* process
+# with *full* Python builtins + unrestricted imports (os, subprocess, socket, etc. all work).
+# The only "controls" are best-effort RLIMIT_AS (Linux-only, not restored, ignored on macOS in some cases)
+# and outer Popen timeout (which did not kill child on expiry). It is NOT a security sandbox.
+# Do not execute untrusted/LLM-generated code via this path. Primary Critic in agents.py now has
+# better (but still limited) restrictions + timeout. Matches none of the "secure sandbox" claims in docs/PRD.
+
 def run_code(code_str, timeout=5, max_memory_mb=100):
     """
     Execute the provided code string in a controlled environment.
-    
+
+    WARNING: timeout param is *advisory only* (ignored inside; caller in code_analyzer enforces via Popen).
+    RLIMIT is best-effort, platform-dependent, and not cleaned up. Full imports allowed inside exec.
+    See module docstring. Not for untrusted code.
+
     Args:
         code_str: String containing Python code to execute
-        timeout: Maximum execution time in seconds
-        max_memory_mb: Maximum memory usage allowed in MB
-        
+        timeout: Maximum execution time in seconds (advisory)
+        max_memory_mb: Maximum memory usage allowed in MB (best-effort)
+
     Returns:
         dict: Results including stdout, stderr, execution time, memory usage, and error info
     """
-    # Set resource limits
-    resource.setrlimit(resource.RLIMIT_AS, (max_memory_mb * 1024 * 1024, max_memory_mb * 1024 * 1024))
+    # Set resource limits (best-effort; may fail on macOS/Windows or without privs)
+    try:
+        resource.setrlimit(resource.RLIMIT_AS, (max_memory_mb * 1024 * 1024, max_memory_mb * 1024 * 1024))
+    except (OSError, ValueError):
+        pass  # platform/perm limitation; continue without hard mem cap
     
     # Prepare capture of stdout and stderr
     stdout_capture = io.StringIO()

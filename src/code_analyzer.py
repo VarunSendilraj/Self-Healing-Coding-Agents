@@ -5,18 +5,37 @@ import subprocess
 import tempfile
 from typing import Dict, Any, List, Optional, Tuple
 
+# WARNING (sandbox review findings): This CodeAnalyzer + code_runner.py is a *secondary* execution
+# path (monkey-patched into some harnesses via code_analyzer_integration). The child runner does
+# unrestricted exec (full imports, no sandbox). Primary path (Critic in agents.py) should be preferred.
+# Temp file cleanup was incomplete (leaks on timeout/JSON err); Popen timeout did not kill child.
+# runner_path default now robustly resolves to sibling in src/ (aids reorg, installed usage).
+# Still: do NOT use for untrusted LLM-generated code. Docs claiming "secure sandbox" are inaccurate.
+
 class CodeAnalyzer:
     """
     Analyze and execute Python code snippets and evaluate their performance and correctness.
     """
-    
-    def __init__(self, runner_path: str = "code_runner.py"):
+
+    def __init__(self, runner_path: Optional[str] = None) -> None:
         """
         Initialize the code analyzer.
-        
+
+        The runner is resolved relative to this module's __file__ by default.
+        This ensures CodeAnalyzer and CodeRunner locate each other reliably
+        regardless of current working directory, PYTHONPATH, `pip install -e .`,
+        or installed package location (both utilities are co-located).
+
         Args:
-            runner_path: Path to the code_runner.py file
+            runner_path: Optional explicit path to code_runner.py. If None (the
+                default), it is auto-discovered as the sibling file next to
+                code_analyzer.py using its own __file__.
         """
+        if runner_path is None:
+            # Resolve relative to *this* module's location (works for src-layout
+            # source tree, editable installs, normal installs, and arbitrary CWD).
+            module_dir = os.path.dirname(os.path.abspath(__file__))
+            runner_path = os.path.join(module_dir, "code_runner.py")
         self.runner_path = os.path.abspath(runner_path)
         if not os.path.exists(self.runner_path):
             raise FileNotFoundError(f"Runner script not found at {self.runner_path}")
@@ -24,32 +43,34 @@ class CodeAnalyzer:
     def run_code(self, code: str, timeout: int = 5) -> Dict[str, Any]:
         """
         Run the provided code and return the execution results.
-        
+
         Args:
             code: Python code to execute
             timeout: Maximum execution time in seconds
-        
+
         Returns:
             dict: Results of code execution
         """
+        temp_path = None
+        process = None
         try:
             # Create a temporary file for the code
             with tempfile.NamedTemporaryFile(suffix='.py', mode='w', delete=False) as temp_file:
                 temp_file.write(code)
                 temp_path = temp_file.name
-            
+
             # Run the code using the runner script
             cmd = [sys.executable, self.runner_path, temp_path]
             process = subprocess.Popen(
-                cmd, 
-                stdout=subprocess.PIPE, 
+                cmd,
+                stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 universal_newlines=True
             )
-            
+
             # Wait for the process to complete with timeout
             stdout, stderr = process.communicate(timeout=timeout + 1)  # Add 1 second buffer
-            
+
             # Parse the results
             try:
                 result = json.loads(stdout)
@@ -61,12 +82,16 @@ class CodeAnalyzer:
                     "stdout": stdout,
                     "stderr": stderr
                 }
-            
-            # Cleanup
-            os.unlink(temp_path)
+
             return result
-            
+
         except subprocess.TimeoutExpired:
+            if process is not None:
+                try:
+                    process.kill()
+                    process.communicate(timeout=1)
+                except Exception:
+                    pass  # best-effort cleanup
             return {
                 "success": False,
                 "error_type": "TimeoutError",
@@ -78,6 +103,13 @@ class CodeAnalyzer:
                 "error_type": type(e).__name__,
                 "error_message": str(e)
             }
+        finally:
+            # Always cleanup temp (fixes leak on timeout/JSON err/other exceptions per review)
+            if temp_path and os.path.exists(temp_path):
+                try:
+                    os.unlink(temp_path)
+                except Exception:
+                    pass  # best effort; avoid masking original err
     
     def analyze_result(self, result: Dict[str, Any]) -> Dict[str, Any]:
         """
